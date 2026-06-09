@@ -100,6 +100,7 @@ waveform=[]
 satVis = 0
 
 file = open('/home/satheeshsk/navic/myL1/signalsFromSAtellite/navic_bin_files/navic_l1_samples/navic_bin_files/rx_samples_navic_l1_4.096Mhz_from_ee_block_terrace2.bin',"rb")
+#file = open('./rx_samples_navic_l1_4.096Msps_wireless_from_EE_block_terrace.bin',"rb")
 
 #read 20 msec from file
 waveform = read_from_file(file, samples_in_10ms,bytes_per_sample)
@@ -231,58 +232,128 @@ for i in range(satVis):
                 max = lock_fail_counter [idx,i]
     print("k=", k)
     
+    
+    plt.figure(figsize=(20,11.5))
+    
     plt.subplot(6,1,1)
-    plt.plot(fqyerr[:,i])
+    plt.plot(fqyerr[:2500,i])
     #plt.ylim([0,0.05])
-    plt.xlabel('time') ; plt.ylabel('Fqy Error')
+    plt.xlabel('Tracking iteration (10 ms)',fontsize=8.5, fontweight='bold') ; plt.ylabel('Fqy Error (Hz)',fontsize=8.5, fontweight='bold')
+    
+    ax = plt.gca()
+    ax.tick_params(axis="x", labelsize=8)
+    ax.tick_params(axis="y", labelsize=8)
+
+    for label in ax.get_xticklabels():
+        label.set_fontweight("bold")
+    for label in ax.get_yticklabels():
+        label.set_fontweight("bold")
     
     plt.subplot(6,1,2)
-    plt.plot(fqynco[:,i])
+    plt.plot(fqynco[:2500,i])
     #plt.ylim([0,0.05])
-    plt.xlabel('time') ; plt.ylabel('Fqy NCO')
+    plt.xlabel('Tracking iteration (10 ms)',fontsize=8.5, fontweight='bold') ; plt.ylabel('Fqy NCO (Hz)',fontsize=8.5, fontweight='bold')
+    
+    ax = plt.gca()
+    ax.tick_params(axis="x", labelsize=8)
+    ax.tick_params(axis="y", labelsize=8)
+
+    for label in ax.get_xticklabels():
+        label.set_fontweight("bold")
+    for label in ax.get_yticklabels():
+        label.set_fontweight("bold")
 
     plt.subplot(6,1,3)
-    plt.plot(pherr[:,i])
+    plt.plot(pherr[:2500,i])
     #plt.ylim([0,0.05])
-    plt.xlabel('time') ; plt.ylabel('Phase Error')
+    plt.xlabel('Tracking iteration (10 ms)',fontsize=8.5, fontweight='bold') ; plt.ylabel('Phase Error (Rad)',fontsize=8.5, fontweight='bold')
+    
+    ax = plt.gca()
+    ax.tick_params(axis="x", labelsize=9)
+    ax.tick_params(axis="y", labelsize=9)
+
+    for label in ax.get_xticklabels():
+        label.set_fontweight("bold")
+    for label in ax.get_yticklabels():
+        label.set_fontweight("bold")
 
     plt.subplot(6,1,4)
-    plt.plot(phnco[:,i])
+    plt.plot(phnco[:2500,i])
     #plt.ylim([0,0.05])
-    plt.xlabel('time') ; plt.ylabel('Phase NCO')
+    plt.xlabel('Tracking iteration (10 ms)',fontsize=8.5, fontweight='bold') ; plt.ylabel('Phase NCO (Rad)',fontsize=8.5, fontweight='bold')
+    
+    ax = plt.gca()
+    ax.tick_params(axis="x", labelsize=8)
+    ax.tick_params(axis="y", labelsize=8)
+
+    for label in ax.get_xticklabels():
+        label.set_fontweight("bold")
+    for label in ax.get_yticklabels():
+        label.set_fontweight("bold")
 
     plt.subplot(6,1,5)
-    plt.plot(delayerr[:,i])
+    plt.plot(delayerr[:2500,i])
     #plt.ylim([0,0.05])
-    plt.xlabel('time') ; plt.ylabel('Delay Error')
+    plt.xlabel('Tracking iteration (10 ms)',fontsize=8.5, fontweight='bold') ; plt.ylabel('Delay Error (Chips)',fontsize=8.5, fontweight='bold')
+    ax = plt.gca()
+    ax.tick_params(axis="x", labelsize=8)
+    ax.tick_params(axis="y", labelsize=8)
+
+    for label in ax.get_xticklabels():
+        label.set_fontweight("bold")
+    for label in ax.get_yticklabels():
+        label.set_fontweight("bold")
     
     plt.subplot(6,1,6)
-    plt.plot(delaynco[:,i])
+    plt.plot(delaynco[:2500,i])
     #plt.plot(pilotOverlay_received)
     #plt.ylim([0,0.05])
-    plt.xlabel('time') ; plt.ylabel('Delay NCO')
+    plt.xlabel('Tracking iteration (10 ms)',fontsize=8.5, fontweight='bold') ; plt.ylabel('Delay NCO (Chips)',fontsize=8.5, fontweight='bold')
     
+    ax = plt.gca()
+    ax.tick_params(axis="x", labelsize=8)
+    ax.tick_params(axis="y", labelsize=8)
+
+    for label in ax.get_xticklabels():
+        label.set_fontweight("bold")
+    for label in ax.get_yticklabels():
+        label.set_fontweight("bold")
     
-    plt.savefig('./myplot.png')
+    plt.savefig("tracking_output.pdf", dpi=600, bbox_inches="tight")
     plt.show()
     
     
     n = 1 #Number of data per bit
     skip = 0 #Forgo few bits as the tracking loops starts early
-    
+    plt.figure(figsize=(20,11.5))
     #Plotting tracking output 
-    plt.scatter(np.real(y_data[:,i]),np.imag(y_data[:,i]),label='Pilot overlay signals detected',color='blue')
-    plt.xlabel('Real') ; plt.ylabel('Imag')
-    plt.scatter(np.real(y_pilot[:,i]),np.imag(y_pilot[:,i]),label='Data signals detected', color='orange')
+    plt.scatter(np.real(y_data[:,i]),np.imag(y_data[:,i]),label=r'Data prompt, $P_d$',color='blue')
+    #plt.xlabel('Real') ; plt.ylabel('Imag')
+    plt.scatter(np.real(y_pilot[:,i]),np.imag(y_pilot[:,i]),label=r'Pilot prompt, $P_p$', color='orange')
     # Axis labels with increased font size
-    plt.xlabel('Real', fontsize=18)
-    plt.ylabel('Imag', fontsize=18)
+    # plt.xlabel('Real', fontsize=10, fontweight='bold')
+    # plt.ylabel('Imag', fontsize=10, fontweight='bold')
     # Legend with larger font
-    plt.legend(fontsize=18)
+    # plt.legend(prop={'size': 8, 'weight': 'bold'})
     # Grid
-    plt.grid(True, which='both', linestyle='--', linewidth=0.5)
+    #plt.grid(True, which='both', linestyle='--', linewidth=0.5)
+    ax = plt.gca()
+    ax.tick_params(axis="x", labelsize=12)
+    ax.tick_params(axis="y", labelsize=12)
+
+    for label in ax.get_xticklabels():
+        label.set_fontweight("bold")
+    for label in ax.get_yticklabels():
+        label.set_fontweight("bold")
     # Save and show
-    plt.savefig('./bits.png')
+    
+    ax.set_xlabel(r'$\mathbf{Re}\{P\}$ (a.u.)', fontsize=12, fontweight='bold')
+    ax.set_ylabel(r'$\mathbf{Im}\{P\}$ (a.u.)', fontsize=12, fontweight='bold')
+
+    ax.legend(prop={'size': 12, 'weight': 'bold'})
+    ax.grid(True)
+    plt.savefig("prompt_output.pdf", dpi=600, bbox_inches="tight")
+    plt.savefig("prompt_output.png", dpi=600, bbox_inches="tight")
     plt.show()
 
 

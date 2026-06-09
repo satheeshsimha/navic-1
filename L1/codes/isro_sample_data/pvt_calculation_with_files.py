@@ -100,7 +100,7 @@ class navic_l1_navigation_data:
             E_k = M_k
             
         else:
-            math.pi
+           E_k =  math.pi
             
         correction = E_k - (M_k + self.e * math.sin(M_k))
 
@@ -318,6 +318,10 @@ def compute_receiver_position(nav_data,no_of_channels):
 subframe_1_10 = np.loadtxt("subframe1_10.txt").astype(int)
 subframe_2_10 = np.loadtxt("subframe2_10.txt").astype(int)
 
+#sv 11 real time
+subframe_1_11 = np.loadtxt("subframe1_11.txt").astype(int)
+subframe_2_11 = np.loadtxt("subframe2_11.txt").astype(int)
+
 # #sv 12
 subframe_1_12 = np.loadtxt("subframe1_12.txt").astype(int)
 subframe_2_12 = np.loadtxt("subframe2_12.txt").astype(int)
@@ -349,36 +353,40 @@ nav_data = []
 '''
 
 ---------------------------------------------------------------------------
- for 10 sv psuedo range = 37852765.858575955
+ for 10 sv psuedo range = 37853309.7908275
 ---------------------------------------------------------------------------
 ---------------------------------------------------------------------------
- for 12 sv psuedo range = 39782522.71080665
+ for 11 sv psuedo range = 36625615.77296827
 ---------------------------------------------------------------------------
 ---------------------------------------------------------------------------
- for 13 sv psuedo range = 37888360.793399975
+ for 12 sv psuedo range = 39782554.07229558
 ---------------------------------------------------------------------------
 ---------------------------------------------------------------------------
- for 14 sv psuedo range = 35937853.511898875
+ for 13 sv psuedo range = 37887791.214307666
 ---------------------------------------------------------------------------
 ---------------------------------------------------------------------------
- for 15 sv psuedo range = 38387999.77886196
+ for 14 sv psuedo range = 35937848.08161957
 ---------------------------------------------------------------------------
 ---------------------------------------------------------------------------
- for 16 sv psuedo range = 38302996.88171526
+ for 15 sv psuedo range = 38386724.29491653
 ---------------------------------------------------------------------------
 ---------------------------------------------------------------------------
- for 17 sv psuedo range = 38052251.90992328
+ for 16 sv psuedo range = 38300633.83368729
 ---------------------------------------------------------------------------
-reftow= 26657.99
+---------------------------------------------------------------------------
+ for 17 sv psuedo range = 38050592.69525192
+---------------------------------------------------------------------------
+reftow= 26639.99
 
 '''
 
-pseudo_ranges = np.array([37852765.858575955,39782522.71080665,37888360.793399975,35937853.511898875,
-                          38387999.77886196,38302996.88171526,38052251.90992328])
+pseudo_ranges = np.array([37853309.7908275,36625615.77296827,39782554.07229558,37887791.214307666,
+                          35937848.08161957,38386724.29491653,38300633.83368729,38050592.69525192])
 
 
 
 nav_data.append(navic_l1_navigation_data(subframe_1_10,subframe_2_10))
+nav_data.append(navic_l1_navigation_data(subframe_1_11,subframe_2_11))
 nav_data.append(navic_l1_navigation_data(subframe_1_12,subframe_2_12))
 nav_data.append(navic_l1_navigation_data(subframe_1_13,subframe_2_13))
 nav_data.append(navic_l1_navigation_data(subframe_1_14,subframe_2_14))
@@ -386,10 +394,10 @@ nav_data.append(navic_l1_navigation_data(subframe_1_15,subframe_2_15))
 nav_data.append(navic_l1_navigation_data(subframe_1_16,subframe_2_16))
 nav_data.append(navic_l1_navigation_data(subframe_1_17,subframe_2_17))
 
-reftow = 26657.99
+reftow = 26639.99
 
 print("\n********************************** Satellite ECEF Positions and Pueudo ranges **********************************\n")
-for i in range(7):
+for i in range(8):
     #if (i != 1 or i!= 4):
     #if (i != 4):
         nav_data[i].pseudorange = pseudo_ranges[i]

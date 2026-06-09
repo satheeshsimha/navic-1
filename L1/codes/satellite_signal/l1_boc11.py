@@ -299,7 +299,7 @@ SV_L1_Pilot_r1 = {
     8: '0225574416605070652',
     9: '1733560674073230405',
    10: '1116277147142260461',
-   11: '0663351450332761127',
+   11: '0152604753526345370',
    12: '1110300535412261305',
    13: '1046105227571557243',
    14: '1020346561064461527',
@@ -1296,6 +1296,17 @@ class NavicDataGen():
         T_s3=np.array(a)
         return A_s3,B_s3,C_s3,D_s3,E_s3,T_s3
     
+    # def bch_encode(self, rawdata):
+    #     # ----------------------Placeholder for BCH encoding logic
+    #     encoded_data = []
+    #     for i in range(52):
+    #         encoded_data = np.append(rawdata[8],encoded_data) 
+    #         encoded_data = encoded_data.astype(np.int16)
+    #         fb = rawdata[0]^rawdata[1]^rawdata[3]^rawdata[4]^rawdata[5]^rawdata[6]^rawdata[7]^rawdata[8]
+    #         rawdata = rawdata[:-1]
+    #         rawdata = np.append(fb,rawdata)
+    #     return encoded_data
+    
     def bch_encode(self,rawdata):
     # BCH(52,9) encoder using generator polynomial x^9 + x^8 + ... + x + 1
     # rawdata: array/list of 9 bits (MSB first)
@@ -2049,7 +2060,7 @@ class NavicTracker:
         self.old_remcarr = self.remcarr
         
         # Carrier wipe-off
-        fc = self.CenterFrequency + self.InitialDopplerShift - self.pFLLNCOOut
+        fc = self.CenterFrequency + self.InitialDopplerShift + self.pFLLNCOOut
         t = np.arange(round(self.currnsamp)+1)/self.SampleRate
         phases = (2*np.pi*fc*t + self.old_remcarr -self.pPLLNCOOut  )
         iqsig = local_u * np.exp(-1j*phases[:-1])
@@ -2087,6 +2098,8 @@ class NavicTracker:
         iq_p_data = iqsig*prn_code_prompt_data
         integpval_data= np.mean(iq_p_data)
         
+        
+        #print("integr pilot=",integpval_pilot, "data=",integpval_data)
 
         #Extract Data for Pilot Channel
         self.y_pilot = integpval_pilot
@@ -2106,7 +2119,7 @@ class NavicTracker:
         # FLL discriminator Pilot
         phasor_pilot = np.conj(fllin_pilot[0])*fllin_pilot[1]
         
-        fqyerr_pilot =  -np.angle(phasor_pilot)/(np.pi*integtime)
+        fqyerr_pilot =  np.angle(phasor_pilot)/(np.pi*integtime)
         
         
         # FLL discriminator Data

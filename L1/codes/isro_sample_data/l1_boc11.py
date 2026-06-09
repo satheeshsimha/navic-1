@@ -11,45 +11,11 @@ from sk_dsp_comm import fec_conv as fec     #pip/pip3 install scikit-dsp-comm
 from numpy_ringbuffer import RingBuffer
 from random import *
 from ldpc import bp_decoder
-import struct
-import csv
+from scipy.interpolate import interp1d
+from scipy.signal import correlate
+
 # PRN Sequence generation API
 #R0 regiser initial parameter for Data signal
-
-
-def csv2bin( csvfile = None, binfile = None ):
-    with open(csvfile, 'r') as c:
-        with open(binfile, 'wb') as b:
-            csvreader = csv.reader(c, delimiter=',')
-            count = 0
-            for row in csvreader:
-                for col in row:
-                    # Little endian 16-bit integers (shorts)
-                    b.write( struct.pack("<h", int(float(col.strip()))) )
-                count += 1
-
-def chunked_read( fobj, chunk_bytes = 4*1024 ):
-    while True:
-        data = fobj.read(chunk_bytes)
-        if( not data ):
-            break
-        else:
-            yield data
-def bin2csv( binfile= None, csvfile= None, chunk_bytes = 4*1024 ):
-    rx_iq_array=[]
-    with open(binfile, 'rb') as b:
-        count=0
-        for data in chunked_read(b, chunk_bytes = chunk_bytes):
-            count += len(data)
-            for i in range(0, len(data), 4):
-                sig_i, = struct.unpack('<h', data[i:i+2])
-                sig_q, = struct.unpack('<h', data[i+2:i+4])
-                sig_i=sig_i/2048.0
-                sig_q=sig_q/2048.0			
-                rx_iq_array.append(1*sig_i+1j*sig_q)
-        rx_iq_array=np.array(rx_iq_array)
-        return rx_iq_array
-
 SV_L1_Data_r0 = {
     1: '0061727026503255544',
     2: '1660130752435362260',
@@ -333,7 +299,7 @@ SV_L1_Pilot_r1 = {
     8: '0225574416605070652',
     9: '1733560674073230405',
    10: '1116277147142260461',
-   11: '0663351450332761127',
+   11: '0152604753526345370',
    12: '1110300535412261305',
    13: '1046105227571557243',
    14: '1020346561064461527',
@@ -881,10 +847,12 @@ class NavicL1sModulator():
         self.m2 = 6
         fsc1 = self.m1*1.023e6
         epsilon1 = fsc1*1/(100*self.sampleRate)
-        self.subCarrPhase1 = epsilon1 
+        #self.subCarrPhase1 = epsilon1 
+        self.subCarrPhase1 = 0
         fsc2 = self.m2*1.023e6
         epsilon2 = fsc2*1/(100*self.sampleRate)
-        self.subCarrPhase2 = epsilon2
+        #self.subCarrPhase2 = epsilon2
+        self.subCarrPhase2 = 0
         
     # columns of x have samples
     # columns of codeTable have sampled PRN sequence 
@@ -947,13 +915,13 @@ class NavicL1sModulator():
         if(m == 1):
             #subCarrier = np.sign(np.sin(2*np.pi*(fsc*t + self.subCarrPhase1)))
             subCarrier = np.sign(np.sin(2*np.pi*fsc*t + self.subCarrPhase1))
-            self.subCarrPhase1 += fsc*N*ts
-            self.subCarrPhase1 -= int(self.subCarrPhase1)
+            self.subCarrPhase1 += 2*np.pi*fsc*N*ts
+            #self.subCarrPhase1 -= int(self.subCarrPhase1)
         if(m == 6):
             #subCarrier = np.sign(np.sin(2*np.pi*(fsc*t + self.subCarrPhase2)))
             subCarrier = np.sign(np.sin(2*np.pi*fsc*t + self.subCarrPhase2))
-            self.subCarrPhase2 += fsc*N*ts
-            self.subCarrPhase2 -= int(self.subCarrPhase2)
+            self.subCarrPhase2 += 2*np.pi*fsc*N*ts
+            #self.subCarrPhase2 -= int(self.subCarrPhase2)
         return subCarrier
     
     def Release(self,m):
@@ -1328,6 +1296,17 @@ class NavicDataGen():
         T_s3=np.array(a)
         return A_s3,B_s3,C_s3,D_s3,E_s3,T_s3
     
+    # def bch_encode(self, rawdata):
+    #     # ----------------------Placeholder for BCH encoding logic
+    #     encoded_data = []
+    #     for i in range(52):
+    #         encoded_data = np.append(rawdata[8],encoded_data) 
+    #         encoded_data = encoded_data.astype(np.int16)
+    #         fb = rawdata[0]^rawdata[1]^rawdata[3]^rawdata[4]^rawdata[5]^rawdata[6]^rawdata[7]^rawdata[8]
+    #         rawdata = rawdata[:-1]
+    #         rawdata = np.append(fb,rawdata)
+    #     return encoded_data
+    
     def bch_encode(self,rawdata):
     # BCH(52,9) encoder using generator polynomial x^9 + x^8 + ... + x + 1
     # rawdata: array/list of 9 bits (MSB first)
@@ -1352,6 +1331,7 @@ class NavicDataGen():
             shift_reg[0] = fb
 
         return encoded_data
+
     
     def ldpc_encode(self, A,B,C,D,E,T,S):
         # ---------------------------Placeholder for LDPC encoding logic
@@ -1504,10 +1484,17 @@ class FractionalDelay():
     self.D_buffer = np.empty((0,0))
     return
 
+# x - input samples
+# SqrtPr - square root of received power
+def PowerScale(x, SqrtPr):
+    rmsPow = np.sqrt(np.mean(np.abs(x)**2, axis=0))
+    rmsPow[rmsPow==0.0] = 1
+    scaledsig = SqrtPr*x/rmsPow
+    return scaledsig
 
 # Acquisition and Tracking API
 
-def navic_pcps_acquisition(x, prnSeq_pilot, fs, fSearch,coherent_integ, non_coherent_integ, threshold=8):
+def navic_pcps_acquisition(x, prnSeq_pilot, prnSeq_data, fs, fSearch,coherent_integ, non_coherent_integ, K1,if_frequency,threshold=100):
 
     """Performs PCPS (Parallel Code Phase Search using FFT algorithm) acquisition
 
@@ -1521,107 +1508,198 @@ def navic_pcps_acquisition(x, prnSeq_pilot, fs, fSearch,coherent_integ, non_cohe
     :return status, codeShift, dopplerShift: status is 'True' or 'False' for signal acquisition. In the case of staus being 'True', it provides coarse estimations of code phase and Doppler shift.
     """
     
-    K = int(x.shape[0]/coherent_integ)
+    #K1 = round(x.shape[0]/(coherent_integ*non_coherent_integ))
+    #K = round(x.shape[0])
     ts = 1/fs
-    t = np.arange(K)*ts
+   # t = np.arange(K)*ts
+
     
-    
+    t_subcarrier = np.arange(K1)*ts
+    phase1 = 0
+    phase2 = 0
     
     #Multiply the pilot and overlay code sequence with Subcarrier
     fsc = 1.023e6  # Subcarrier1 - 1.023MHz
-    epsilon = fsc*1/(100*fs)
-    #subCarrier = np.sign(np.sin(2*np.pi*(fsc*t + epsilon)))
-    subCarrier = np.sign(np.sin(2*np.pi*fsc*t + epsilon))
     
+    pilotSig = (1-2*prnSeq_pilot)
+    dataSig = (1-2*prnSeq_data)
     
+    alpha = (6/11)**0.5
+    beta = (4/110)**0.5
+    gamma = (4/11)**0.5
+    eeta = (6/110)**0.5
     
-    pilotSig = 1-2*prnSeq_pilot
-    
-    prnSeq_pilot_FFT = np.conjugate(np.fft.fft(pilotSig*subCarrier))
-    
-   
     N = fSearch.shape[0]
-   # ts = 1/fs
-    #t = np.arange(K)*ts
-    #start = 0 
-    #end = K
     max_of_max = 0
+    max_of_max_d = 0
     fDev = 0
     tau = 0
+    subCarrier_boc11 = np.sign(np.sin(2*np.pi*fsc*t_subcarrier+phase1))
+    subCarrier_boc61 = np.sign(np.sin(2*np.pi*6*fsc*t_subcarrier+phase2))
+                
+    BocPilotSig1 = pilotSig * subCarrier_boc11
+    BocDataSig1 = dataSig * subCarrier_boc11
+    BocPilotsig6 = pilotSig * subCarrier_boc61
+    interplexSig = BocPilotSig1* BocDataSig1 *  BocPilotsig6
+    
+    prnSeq_pilot_FFT = np.conjugate(np.fft.fft(alpha*BocPilotSig1))
+    
+    prnSeq_data_FFT = np.conjugate(np.fft.fft(gamma*BocDataSig1))
+    
+    #prnSeq_pilot_FFT = np.conjugate(np.fft.fft((alpha*BocPilotSig1)+ (1j*(gamma*BocDataSig1))))
+    
     for i in range(0,N):
-        non_coherent_prod = np.zeros(K)
-        Rxd = np.zeros(K)
+        Rxd = np.zeros(K1)
+        Rxd_pilot = np.zeros(K1)
+        Rxd_data = np.zeros(K1)
+        non_coherent_prod_pilot = np.zeros(K1, dtype=np.complex_)
+        non_coherent_prod_data = np.zeros(K1, dtype=np.complex_)
+        
+        #x_iq = x*np.exp(-1j*2*np.pi*(fSearch[i]+if_frequency)*t)
         for  a in range(0,non_coherent_integ):
-            coherent_prod = np.zeros(K, dtype = np.complex_)
+            coherent_prod_pilot = np.zeros(K1, dtype = np.complex_)
+            coherent_prod_data = np.zeros(K1, dtype = np.complex_)
             for b in range(0, coherent_integ):
-                start = b*K
-                end = (b*K)+(K)
-                x_iq = x[start:end]*np.exp(-1j*2*np.pi*fSearch[i]*t)
+                start = a*K1
+                end = (a*K1)+(K1)
+                x_iq = x[start:end]*np.exp(-1j*2*np.pi*(fSearch[i]+if_frequency)*t_subcarrier)
+                #x_iq = x*np.exp(-1j*2*np.pi*(fSearch[i]+if_frequency)*t_subcarrier)
                 XFFT = np.fft.fft(x_iq)
-                YFFT = XFFT*prnSeq_pilot_FFT
-                coherent_prod = coherent_prod+YFFT
-                                
-            non_coherent_prod =  (1/K)*np.fft.ifft(coherent_prod)
-            Rxd = Rxd + np.abs(non_coherent_prod)
-
+                YFFT_pilot = XFFT*prnSeq_pilot_FFT
+                coherent_prod_pilot = coherent_prod_pilot + YFFT_pilot
+                
+                YFFT_data = XFFT*prnSeq_data_FFT
+                coherent_prod_data = coherent_prod_data + YFFT_data
+                
+                # phase1 = (phase1 + 2*np.pi*fsc*K1*ts)%(2*np.pi)
+                # phase2 = (phase2 + 2*np.pi*6*fsc*K1*ts)%(2*np.pi)
+                
+                                   
+            non_coherent_prod_pilot =  (1/K1)*np.fft.ifft(coherent_prod_pilot)
+            Rxd_pilot = Rxd_pilot + (np.abs(non_coherent_prod_pilot))**2
+            
+            non_coherent_prod_data =  (1/K1)*np.fft.ifft(coherent_prod_data)
+            Rxd_data = Rxd_data + (np.abs(non_coherent_prod_data))**2
+            
+        # #full[:,i]= Rxd_p
+        Rxd = Rxd_pilot + Rxd_data
+        
+        dummy = np.copy(Rxd)
         maxIndex = np.argmax(Rxd)
         max_val = Rxd[maxIndex]
-    
-        #Compute Peak to noise ratio
-        for ind in range(-2,3,1):
-            index = (maxIndex + ind+ K)%K
-            Rxd[index] = 0
-    
-        noise = (np.sum(Rxd))/(K-5)
-        p2n = max_val/noise
         
+        # if (fSearch[i] == 500 or fSearch[i] == 650):
+        #     print("f=", fSearch[i], "maxIndex=", maxIndex, "max val=", max_val)
+        #     plt.plot(Rxd)
+        #     plt.xlabel('time') ; plt.ylabel('RX')
+        #     plt.show()
+        #     print("max index=",maxIndex, "max val=", max_val)
+        
+        #Compute Peak to noise ratio
+        for ind in range(-19,18,1):
+            index = (maxIndex + ind+ K1)%K1 # Make values 0 around one chip duration on either side of max value
+            Rxd[index] = 0
+        noise = (np.sum(Rxd))/(K1-36)
+        p2n = max_val/noise   
         if( p2n > max_of_max ) :
             max_of_max = p2n
             fDev = fSearch[i]
             tau = maxIndex
-   
-    '''
-    plt.plot(np.abs(Rxd)**2)
-    plt.ylim([0,0.05])
-    plt.xlabel('time') ; plt.ylabel('Nav Data')
-    l=np.abs(Rxd)**2
-    time_values = np.arange(K)
-    X, Y = np.meshgrid(time_values, fSearch)
-    fig = plt.figure()
-    ax = fig.add_subplot(111, projection='3d')
-    cmap = plt.get_cmap('jet')  # You can use other colormaps as well
-    norm = plt.Normalize(l.min(), l.max())
-    colors = cmap(norm(l))
-    surf = ax.plot_surface(X, Y, l.T, cmap=cmap)
-
-    ax.set_xlabel('Time')
-    ax.set_ylabel('Doppler Frequency')
-    ax.set_zlabel('Rxd')
-    ax.set_title('3D Plot of Matrix Data with Doppler Frequencies')
-    fig.colorbar(surf, ax=ax, shrink=0.5, aspect=10)
-    plt.show()
-    '''
+            noise_maxP2n = noise
+            maxPower_maxP2n = max_val
+        
+        # #Compute peak to second peak ratio
+        # for ind in range(-5,6,1):
+        #     index = (maxIndex + ind+ K1)%K1 # Make values 0 around one chip duration on either side of max value
+        #     Rxd[index] = 0
+        
+        # second_max_index = np.argmax(Rxd)
+        # second_max_val = Rxd[second_max_index]
+        # p2sp = max_val/second_max_val
+        
+        # print(p2sp,fSearch[i],maxIndex,max_val,second_max_val)
+        
+        # if( p2sp > max_of_max ) :
+        #     max_of_max = p2sp
+        #     fDev = fSearch[i]
+        #     tau = maxIndex
+        #     second_peak = second_max_val
+        #     maxPower_maxP2sp = max_val
+            
     
-    #powIn = np.mean(np.abs(x[0:K])**2)
-    #sMax = np.abs(Rxd[maxRow, maxCol])**2
-    #thresholdEst = 2*K*sMax/powIn
+    print("Pilot peak to noise ratio =", max_of_max,  "max power=", maxPower_maxP2n,"corresponding noise=", noise_maxP2n) 
+    #print("Pilot peak to second peak ratio =", max_of_max,  "max power=", maxPower_maxP2sp,"corresponding second peak=", second_peak) 
+    # print("Pilot max =", max_of_max,  "max power=", max_val)
     
     
+    
+    # l=np.abs(dummy)**2
+    # time_values = np.arange(K1)
+    # X, Y = np.meshgrid(time_values, fSearch)
+    # fig = plt.figure()
+    # ax = fig.add_subplot(111, projection='3d')
+    # cmap = plt.get_cmap('jet')  # You can use other colormaps as well
+    # norm = plt.Normalize(l.min(), l.max())
+    # colors = cmap(norm(l))
+    # surf = ax.plot_surface(X, Y, l.T, cmap = plt.cm.cividis)
 
-    #print("thresholdEst",thresholdEst)
-    #print("powIn",powIn)
-    #print("sMax",sMax)
+    # ax.set_xlabel('Time')
+    # ax.set_ylabel('Doppler Frequency')
+    # ax.set_zlabel('Rxd')
+    # ax.set_zlim(0,0.02)
+    # ax.set_title('3D Plot of Matrix Data with Doppler Frequencies')
+    # fig.colorbar(surf, ax=ax, shrink=0.5, aspect=10)
+    # plt.show()
+    
+    # sMax = np.abs(Rxd[maxRow, maxCol])**2
+    # thresholdEst = 2*K*sMax/powIn
+    
+    # print("thresholdEst",thresholdEst)
+    # print("powIn",powIn)
+    # print("sMax",sMax)
+    # result_secondary_max = []
+    # for row in Rxd:
+    #     second = np.sort(row)[-2] #Finds the second highest number
+    #     i = np.where(row == second) #Looks for where the condition is true
+    #     result_secondary_max.append(i[0][0]) #Appends the first occurence
+    # print(result_secondary_max)
+    
+    # result_primary_max = []
+    # for row in Rxd:
+    #     second = np.sort(row)[-1] #Finds the second highest number
+    #     i = np.where(row == second) #Looks for where the condition is true
+    #     result_primary_max.append(i[0][0]) #Appends the first occurence
+    # print(result_primary_max)
 
-    print("peak to noise ratio=", max_of_max) 
+    # primary_to_secondary_peak_ratio = []
+    # for i in range (K):
+    #     primary_to_secondary_peak_ratio.append( Rxd[i,result_primary_max[i]]/Rxd[i,result_secondary_max[i]])
+    
+    # prim_sec_array = np.array(primary_to_secondary_peak_ratio)
+    # maxP2SIndex = np.argmax(prim_sec_array)
+    # maxP2SIndex_Val = prim_sec_array[maxP2SIndex]
+    
+    # if (maxP2SIndex_Val > threshold):
+    #     return True, fSearch[result_primary_max[maxP2SIndex]], maxP2SIndex
+    # else:
+    #     return False, 0, 0
+    
+    
     if(max_of_max > threshold):
+        # print ("tau=",tau, "doppler=", fDev)
+        # plt.plot(dummy1)
+        # plt.xlabel('time') ; plt.ylabel('RX')
+        # plt.show()
         return True, tau, fDev
     else:
-        return False, 0, 0      
+        return False, 0, 0
+    
+        
+      
 
 #This class is used to estimate SNR and Phase lock indicator
 # https://gnss-sdr.org/docs/sp-blocks/tracking/#fn:Petovello10 : Implemented the Code Lock 
 # Indicator and Phase lock Indicator as per the link
-
 class LockIndicator():
     def __init__(self, size, sample_rate, code_length):
       self.buf = RingBuffer(capacity = size, dtype=np.complex_)
@@ -1635,26 +1713,31 @@ class LockIndicator():
         if (l == self.buf._capacity):
               estimated_sig_power = np.mean(np.abs(np.real(self.buf)))**2
               estimated_total_power = np.mean(np.abs(self.buf)**2)
-              #print("sig power=", estimated_sig_power, "total=", estimated_total_power )
-              rho_cap =  (estimated_sig_power)/(estimated_total_power - estimated_sig_power)
-              CN0_cap = 10* math.log10(rho_cap) + 10*math.log10(self.sample_rate/2.0) - 10*math.log10(self.code_length)
-              a = 10* math.log10(rho_cap)
-              #print("rho=", rho_cap, "SNR=", a,"cn0=", CN0_cap)
-              return CN0_cap      
+              if ((estimated_total_power - estimated_sig_power) != 0):
+                rho_cap =  (estimated_sig_power)/(estimated_total_power - estimated_sig_power)
+                CN0_cap = 10* math.log10(rho_cap) + 10*math.log10(self.sample_rate/2.0) - 10*math.log10(self.code_length)
+                return CN0_cap   
+              else : 
+                return 0   
         else : 
             return np.NAN
     def phase_lock_indicator(self) :
+        pli = 0
         l = len(self.buf)
         if (l == self.buf._capacity):
             a = np.sum(np.real(self.buf))**2
             b = np.sum(np.imag(self.buf))**2
-            pli =  (a-b)/(a+b)
+            # a = np.sum(np.imag(self.buf))**2
+            # b = np.sum(np.real(self.buf))**2
+            if ((a+b) != 0 ):
+                pli =  (a-b)/(a+b)
             return pli  
         else : 
             return np.NAN
 
 #acquisition will provide rough frequency and code offsets. tracking will do precise calculation of frequency shifts and code delays
 #thereby locks the values once threshold is reached
+
 class NavicTracker:
     def __init__(self, prnId ):
         # Public, tunable properties
@@ -1662,7 +1745,8 @@ class NavicTracker:
         self.InitialDopplerShift = 0
         self.DisablePLL = False
         self.PLLIntegrationTime = 10  # In milliseconds
-        
+        self.CodePeriod = 10 # In milliseconds
+        self.corr_count = 0
 
         # Signal properties
         self.PRNID = prnId
@@ -1677,7 +1761,7 @@ class NavicTracker:
         self.PLLNoiseBandwidth = 18
         
         # Properties of code tracking loop
-        self.DLLOrder = 1
+        self.DLLOrder = 2
         self.DLLNoiseBandwidth = 1
 
         # Pre-computed constants
@@ -1701,6 +1785,7 @@ class NavicTracker:
         self.pPLLWPrevious2 = 0
         self.pPLLNCOOut = 0
         self.pPreviousPhase = 0
+        self.pPreviousPhErr = 0
 
         # DLL properties
         self.pDLLGain1 = None
@@ -1709,8 +1794,7 @@ class NavicTracker:
         self.pDLLWPrevious1 = 0
         self.pDLLNCOOut = 0
         self.pDLLNaturalFrequency = None
-        self.pPromptCode_pilot = None
-        self.pPromptCode_data = None
+        
 
         # General properties
         self.pNumIntegSamples = None
@@ -1721,6 +1805,7 @@ class NavicTracker:
         #self.pBuffer_data = None
         self.numSamplesPerCodeBlock = 0
         self.alpha = 0.6 # Pilot Discriminator weight
+        self.correction = 0
         
         #Code Tables
         
@@ -1731,66 +1816,76 @@ class NavicTracker:
         #self.symbolRate = 100
         self.codeTable_data = genNavicCaCode_Data(self.PRNID).astype(float)
         self.codeTable_pilot = genNavicCaCode_Pilot(self.PRNID).astype(float)
+        self.propmptCode_Pilot_CurrentIndex = 0
+        self.propmptCode_Data_CurrentIndex = 0
         
         
         #Subcarrier
         self.subcarrierFrequency = 1.023e6 # Subcarrier frequency
         epsilon1 = self.subcarrierFrequency*1/(100*self.SampleRate)
-        self.subCarrPhase1 = epsilon1 
+        #self.subCarrPhase1 = epsilon1 
+        self.subCarrPhase1 = 0 
+        self.subCarrPhase2 = 0
+        self.subCarrier11 = None
+        self.subCarrier61 = None
+        self.BOC11_prncode_pilot = None
+        self.BOC11_prncode_data  = None
+        
         
         #SNR Calculation for Code lock indicator and Phase lock indicator
         self.bufsize_power_estimation = 10
         self.lock_fail_counter = 0
         self.lock_fail_counter_threshold = 50
-        
-                
-    def updatePromptCode(self):
-        # Initialize the code
-        numCACodeBlocks = self.PLLIntegrationTime/10 # Each C/A-code block is of 10 milliseconds.
-        
-        ########################
-        
-       # codeNumSample_pilot = self.codeTable_pilot.shape[0]
-        
-        #overlay_rep = int(codeNumSample_pilot/self.PLLIntegrationTime)
-        #symbols_covered = int(self.PLLIntegrationTime*1e-3*self.symbolRate)
-        
-        
-        #codeTable_o = self.codeTable_pilot_overlay[self.cstart: (self.cstart+symbols_covered)]
-        
-        #codeTable_o_rep = np.repeat(codeTable_o, overlay_rep)
-        
-        #self.cstart = (self.cstart+symbols_covered)%self.pilotOverlayCodeLength
-        
-        
-        
-        # Subcarrier generation for BOC
-        t = np.arange(int(self.SampleRate* self.PLLIntegrationTime*1e-3))/(int(self.SampleRate))
-        #subCarrier = np.sign(np.sin(2*np.pi*(self.subcarrierFrequency*t+self.subCarrPhase1)))
-        subCarrier = np.sign(np.sin(2*np.pi*self.subcarrierFrequency*t+self.subCarrPhase1))
-        
-        
-        pilotSig = 1-2 * np.tile(self.__upsample_table(self.codeTable_pilot, self.SampleRate, len(self.codeTable_pilot)), numCACodeBlocks)
-        
-        dataCodeSig = 1-2*np.tile(self.__upsample_table(self.codeTable_data, self.SampleRate, len(self.codeTable_data)), numCACodeBlocks)
 
+        #Kalaman Filter Settings for Frequency Error estimate
+        self.state_estimate_freq = 0.0
+        self.state_covariance_freq = 1.0
+        self.process_covariance_freq = 20**2 #0.01**2
+        self.measurement_covariance_freq = 100*2 #0.1**2
+        
+        #Kalaman Filter Settings for Phase Error estimate
+        self.state_estimate_phase = 0.0
+        self.state_covariance_phase = 1.0
+        self.process_covariance_phase = 0.5**2 #0.01**2
+        self.measurement_covariance_phase = 1*2 #0.1**2
+        
+        #parameters for fine delay
+        self.space_left_in_20msbuf = 0
+        self.samples_left_in_temp_buf = 0
+        self.curr_len_20msbuf = 0
+        self.current_copy_index = 0
+        self.remaining_samples = 0
+        self.sample_count = 0 
+        
+        # reset the correlator output
+        self.y_pilot = 0 +1j*0
+        self.y_data = 0 +1j*0
+        self.Correlators = 0
+        
+        self.subCarrArray = np.tile([1,-1],self.dataCodeLength)
+        
+        self.early_late_spacing = 0.1
+        self.very_early_very_late_spacing = 0.45
         
         
-        self.pPromptCode_pilot = pilotSig*subCarrier      # added subcarrier multipication
-        self.pPromptCode_data = dataCodeSig*subCarrier
 
-        ######################
-        self.pSamplesPerChip = self.SampleRate / self.ChipRate
-        sampleFactor = Fraction(self.pSamplesPerChip)
-        #upSampleFactor = sampleFactor.numerator; downSampleFactor = sampleFactor.denominator
-        self.numSamplesPerCodeBlock = self.SampleRate * 10e-3 # As each code block is of 10e-3 seconds
-        
-        
+    def circular_block_access(self, arr, start_index, block_size):
+        result = []
+        array_length = len(arr)
+    
+        # Iterate through the block
+        for i in range(start_index, start_index + block_size):
+        # Wrap around the index if it exceeds the array length
+            index = i % array_length
+            result.append(arr[index])
+    
+        return np.array(result)
+
     
     def setupImpl(self, dataCodeLength, U, cn0_min, detector_threshold, lock_fail_counter_threshold):
 
         # Perform one-time calculations, such as computing constants
-        self.pNumIntegSamples = self.SampleRate*self.PLLIntegrationTime*1e-3
+        self.pNumIntegSamples = round(self.SampleRate*self.PLLIntegrationTime*1e-3)
         # PLLIntegrationTime is in milliseconds. Hence multiply by 1e-3 to get it into sec
 
         # Calculate loop parameters for DLL
@@ -1801,10 +1896,12 @@ class NavicTracker:
             self.pDLLNaturalFrequency = self.DLLNoiseBandwidth/0.53
             self.pDLLGain1 = self.pDLLNaturalFrequency**2
             self.pDLLGain2 = self.pDLLNaturalFrequency*1.414
+            # self.pDLLGain1 = 1.5#1.891891892
+            # self.pDLLGain2 = 1#.353351351
         else: # self.DLLOrder == 3
             self.pDLLNaturalFrequency = self.DLLNoiseBandwidth/0.7845
             self.pDLLGain1 = self.pDLLNaturalFrequency**3
-            self.pDLLGain2 = self.pDLLNaturalFrequency*1.1
+            self.pDLLGain2 = (self.pDLLNaturalFrequency**2)*1.1
             self.pDLLGain3 = self.pDLLNaturalFrequency*2.4
 
         # Calculate loop parameters for FLL
@@ -1818,7 +1915,7 @@ class NavicTracker:
         else: # self.FLLOrder == 3
             self.pFLLNaturalFrequency = self.FLLNoiseBandwidth/0.7845
             self.pFLLGain1 = self.pFLLNaturalFrequency**3
-            self.pFLLGain2 = self.pFLLNaturalFrequency*1.1
+            self.pFLLGain2 = (self.pFLLNaturalFrequency**2)*1.1
             self.pFLLGain3 = self.pFLLNaturalFrequency*2.4
 
         # Calculate loop parameters for PLL
@@ -1832,7 +1929,7 @@ class NavicTracker:
         else: # self.PLLOrder == 3
             self.pPLLNaturalFrequency = self.PLLNoiseBandwidth/0.7845
             self.pPLLGain1 = self.pPLLNaturalFrequency**3
-            self.pPLLGain2 = self.pPLLNaturalFrequency*1.1
+            self.pPLLGain2 = (self.pPLLNaturalFrequency**2)*1.1
             self.pPLLGain3 = self.pPLLNaturalFrequency*2.4
         
         #Lock Indicator parameters for Power Estimation and Phase Lock Indicator
@@ -1842,225 +1939,314 @@ class NavicTracker:
         self.CN0_min = cn0_min 
         self.carrier_lock_detector_threshold = detector_threshold
         self.lock_fail_counter_threshold = lock_fail_counter_threshold
-        self.updatePromptCode()
+        #self.updatePromptCode()
         
-        # Calculate number of samples in delay
-        numsamprot = round(self.InitialCodePhaseOffset * self.pSamplesPerChip) # Number of samples to rotate
-        self.pNumSamplesToAppend = self.numSamplesPerCodeBlock - (numsamprot % self.numSamplesPerCodeBlock)
+        self.extra_delay = 0
+       
+        self.remcode_pilot = 0
+        self.old_remcode_pilot = 0
+        self.remcode_data = 0
+        self.old_remcode_data = 0
+        
+        self.remcarr = 0
+        self.old_remcarr = 0
+        self.currnsamp = self.pNumIntegSamples
+        self.codeFreq = self.ChipRate
+        self.carrierFrequency = self.InitialDopplerShift + self.CenterFrequency
+        self.carrfreq = self.carrierFrequency
+        
+        #variables related to fine delay correction
+        self.space_left_in_20msbuf = 0
+        self.samples_left_in_temp_buf = 0
+        self.current_copy_index = self.InitialCodePhaseOffset
+        self.remaining_samples = 0
+        self.samp_20msec_buff = np.array(self.pNumIntegSamples*2, dtype = complex)
+        self.temp_buff  = np.array(self.pNumIntegSamples, dtype = complex) 
+        self.curr_len_20msbuf = 2 * self.pNumIntegSamples
+        
+        self.pSamplesPerChip = self.SampleRate / self.ChipRate
+        self.numSamplesPerCodeBlock = self.SampleRate * 10e-3 # As each code block is of 10e-3 seconds
+        #self.prnCode_InitialSetup()  # Create subcarrier * prncode
+    
+    def prnCode_InitialSetup(self):
+        indexArray = 0.5*np.arange(2*self.dataCodeLength)
+        indexArray = indexArray.astype(int)
+        
+        prncode_pilot = self.codeTable_pilot[indexArray]
+        prncode_data = self.codeTable_data[indexArray]
+        
+        alpha = (6/11)**0.5
+        gamma = (4/11)**0.5
+        
+        self.BOC11_prncode_pilot = alpha*self.subCarrArray*(1-2*prncode_pilot)
+        self.BOC11_prncode_data  = gamma*self.subCarrArray*(1-2*prncode_data)
+        
+    
+    def finedealy_correction(self,samp):
+    
+        #local_samp = np.copy(samp) #copy samp  to the dummy array
+        #Copy the samples of length "currn_samp" from starting index "current_copy_index" from 20msec buff to running_samp array*/
+        running_samp = np.copy(self.samp_20msec_buff[self.current_copy_index:self.current_copy_index+self.currnsamp])
+   
+        #If the required samples are not there in 20msec buffer append zeros at that place*/
+        if (self.curr_len_20msbuf < self.currnsamp):
+            np.append(running_samp, [0]*(self.currnsamp-self.curr_len_20msbuf))
+            self.current_copy_index += self.curr_len_20msbuf
+        else :
+            self.current_copy_index += self.currnsamp
+            
+        self.remaining_samples = self.curr_len_20msbuf - self.current_copy_index
+
+        # Move remaining samples in 20msec buff  to the front of twenty_ms_buf */
+        if (self.remaining_samples > 0):
+            self.samp_20msec_buff[:self.remaining_samples] = self.samp_20msec_buff[self.current_copy_index:self.current_copy_index+self.remaining_samples]
+        
+        #update the parameters
+        self.curr_len_20msbuf = self.remaining_samples
+        self.current_copy_index = self.remaining_samples
+        self.space_left_in_20msbuf = 2 * self.pNumIntegSamples - self.remaining_samples
+
+        if (self.space_left_in_20msbuf > 0) :
+
+            if ((self.samples_left_in_temp_buf > 0) and (self.space_left_in_20msbuf >= self.samples_left_in_temp_buf)) :
+        
+                self.samp_20msec_buff[self.current_copy_index:self.current_copy_index+self.samples_left_in_temp_buf] = self.temp_buff[self.pNumIntegSamples-self.samples_left_in_temp_buf:]
+                self.curr_len_20msbuf += self.samples_left_in_temp_buf
+                self.space_left_in_20msbuf -= self.samples_left_in_temp_buf
+                self.current_copy_index += self.samples_left_in_temp_buf
+                self.samples_left_in_temp_buf = 0
+        
+            elif ((self.samples_left_in_temp_buf > 0) and (self.space_left_in_20msbuf < self.samples_left_in_temp_buf)) :
+                self.samp_20msec_buff[self.current_copy_index:self.current_copy_index+self.space_left_in_20msbuf] = self.temp_buff[self.pNumIntegSamples-self.samples_left_in_temp_buf:self.pNumIntegSamples-self.samples_left_in_temp_buf+self.space_left_in_20msbuf]
+                self.samples_left_in_temp_buf -= self.space_left_in_20msbuf
+                self.current_copy_index += self.space_left_in_20msbuf
+                self.curr_len_20msbuf += self.space_left_in_20msbuf
+                self.space_left_in_20msbuf = 0
+
+        if (self.space_left_in_20msbuf > 0):
+            #Now we have to fill up the remainig "space_left_in_20msbuf" in 20ms buf
+            #read the 10msec of samples from file to temp buff */
+            self.temp_buff = np.copy(samp)
+
+            #fill up newly copied 10msec samples into remaining space of 20msbuf
+            if (self.space_left_in_20msbuf >= self.pNumIntegSamples):
+                self.samp_20msec_buff[self.current_copy_index:self.current_copy_index+self.pNumIntegSamples] = self.temp_buff
+                self.space_left_in_20msbuf -= self.pNumIntegSamples
+                self.current_copy_index += self.pNumIntegSamples
+                self.curr_len_20msbuf += self.pNumIntegSamples
+                self.samples_left_in_temp_buf = 0
+            else :
+                self.samp_20msec_buff[self.current_copy_index:self.current_copy_index+self.space_left_in_20msbuf] = self.temp_buff[:self.space_left_in_20msbuf]
+                self.curr_len_20msbuf += self.space_left_in_20msbuf
+                self.samples_left_in_temp_buf = self.pNumIntegSamples - self.space_left_in_20msbuf
+                self.current_copy_index += self.space_left_in_20msbuf
+                self.space_left_in_20msbuf = 0
+        
+        self.current_copy_index = 0
+
+        return running_samp
+    
+    
+
+    def new_prn_code_interpolation(self, output_prn_code_pilot, output_prn_code_data,ci, coff, n, len):
+
+            #make the initial_code_offet in range of (0,len)
+            alpha = (6/11)**0.5
+            gamma = (4/11)**0.5
+            #val = int(self.Correlators/2)
+            
+            coff -= np.floor(coff / len) * len
+            temp = coff
+            #printf("coff = %.9f  ci = %.9f\n",coff,ci);
+            for i in range(n):
+            
+                if (coff >= len):
+                    coff -= len
+                chip_index = int(coff)
+                sub_index  = int(2 * coff)  # BOC(1,1) has 2x subcarrier per chip
+
+                output_prn_code_pilot[i] = alpha * self.subCarrArray[sub_index] * (1 - 2 * self.codeTable_pilot[chip_index])
+                output_prn_code_data[i]  = gamma * self.subCarrArray[sub_index] * (1 - 2 * self.codeTable_data[chip_index])
+                coff += ci
+            
+            #coff = temp + ci*(n+2*val)
+            coff = coff -len
+            # coff -= np.floor(coff / len) * len
+            
+            # return coff - val*ci
+            return coff
+    
+    def new_prn_code_interpolation1(self, output_prn_code_pilot, output_prn_code_data,
+                                   ci, coff, n, len):
+
+        #make the initial_code_offet in range of (0,len)
+        alpha = (6/11)**0.5
+        gamma = (4/11)**0.5
+                
+        # early_coff  = coff + self.early_late_spacing
+        # late_coff   = coff - self.early_late_spacing
+        # very_early_coff = coff + self.very_early_very_late_spacing
+        # very_late_coff  = coff - self.very_early_very_late_spacing
+        
+        #wrap into [0,len]
+        coff %= len
+        # early_coff  %= len
+        # late_coff   %= len
+        # very_early_coff %= len
+        # very_late_coff  %= len
+        ##Generate sample by sample replica vectors
+        samp_idx = np.arange(n, dtype=np.float64)
+        a = samp_idx*ci
+        
+        phase_P    = (coff + a) % len
+        # phase_E   = (early_coff +a) % len
+        # phase_L   = (late_coff   + a) % len
+        # phase_VE  = (very_early_coff + a) % len
+        # phase_VL  = (very_late_coff  + a) % len
+           
+        chip_index_P   = phase_P.astype(int)
+        sub_index_P    = (2*phase_P).astype(int)        # 0…2LEN-1
+        # early_chip_index     = phase_E.astype(int)
+        # early_sub_index      = (2*phase_E).astype(int)
+        # late_chip_index     = phase_L.astype(int)
+        # late_sub_index      = (2*phase_L).astype(int)
+        # very_early_chip_index    = phase_VE.astype(int)
+        # very_early_sub_index     = (2*phase_VE).astype(int)
+        # very_late_chip_index    = phase_VL.astype(int)
+        # very_late_sub_index     = (2*phase_VL).astype(int)
+            
+            
+            
+        output_prn_code_pilot[:] = alpha * self.subCarrArray[sub_index_P] * (1 - 2 * self.codeTable_pilot[chip_index_P])
+        # output_early_prn_code_pilot[:] = alpha * self.subCarrArray[early_sub_index] * (1 - 2 * self.codeTable_pilot[early_chip_index])
+        # output_late_prn_code_pilot[:] = alpha * self.subCarrArray[late_sub_index] * (1 - 2 * self.codeTable_pilot[late_chip_index])
+        # output_very_early_prn_code_pilot[:] = alpha * self.subCarrArray[very_early_sub_index] * (1 - 2 * self.codeTable_pilot[very_early_chip_index])
+        # output_very_late_prn_code_pilot[:] = alpha * self.subCarrArray[very_late_sub_index] * (1 - 2 * self.codeTable_pilot[very_late_chip_index])
         
         
-    def stepImpl(self, u):
+        output_prn_code_data[:]  = gamma * self.subCarrArray[sub_index_P] * (1 - 2 * self.codeTable_data[chip_index_P])
+         
+        coff_next = phase_P[-1] + ci - len
+            
+        return coff_next
+    
+    
+    def stepImpl(self, u, iter):
         # Implement algorithm. Calculate y as a function of input u and
         # discrete states.
         
+        np.set_printoptions(precision=5,suppress = True) 
+        self.currnsamp = round((self.dataCodeLength - self.remcode_pilot)/(self.codeFreq/self.SampleRate))
+        #print(iter,"currnsamp=",self.currnsamp,"remcode=",self.remcode_pilot,"code freq=",self.codeFreq,"\n")
         
+        #Apply fine delay correction
+        local_u = self.finedealy_correction(u)
         
-        coarsedelay = round(self.pNumSamplesToAppend)    # Me added round()
-        numSamplesPerCodeBlock = self.SampleRate * 10e-3  # As each code block is of 1e-3 seconds
-        finedelay = round(self.pDLLNCOOut * self.pSamplesPerChip)
-        
-        if len(self.pBuffer) != coarsedelay + finedelay:
-            numextradelay = coarsedelay + finedelay - len(self.pBuffer)
-            if numextradelay > 0:
-                self.pBuffer = np.concatenate([np.zeros(numextradelay), self.pBuffer])
-                #self.pBuffer_data = np.concatenate([np.zeros(numextradelay), self.pBuffer_data])
-            else:  # numextradelay < 0. Equal to zero is not possible because of the first if condition
-                if abs(numextradelay) < len(self.pBuffer):
-                    # Remove samples from pBuffer itself
-                    self.pBuffer = self.pBuffer[abs(numextradelay):]
-                    #self.pBuffer_data = self.pBuffer_data[abs(numextradelay):]
-                else:
-                    n = numSamplesPerCodeBlock + numextradelay
-                    self.pBuffer = np.concatenate([np.zeros(n), self.pBuffer])
-                    #self.pBuffer_data = np.concatenate([np.zeros(n), self.pBuffer_data])
-        
-        #local_u = u
         # Buffer the input
         integtime = self.PLLIntegrationTime*1e-3 # PLLIntegrationTime is in milliseconds. Hence multiply by 1e-3 to get it into sec
-       
-        [u, self.pBuffer] = np.split(np.append(self.pBuffer, u), [round(self.SampleRate*integtime)])
-        #[self.pBuffer,u] = np.split(np.append(self.pBuffer, u), [round(self.SampleRate*integtime)])
-       
-       #The below line is added to fix the bug related to receiveing correct data with one bit delay
-        [localbuf, buf] = np.split(np.append(self.pBuffer, np.zeros(len(u))), [round(self.SampleRate*integtime)]) 
-       
-       
+        
+        #copy the previous integrated values to the old values
+        self.old_y_pilot = self.y_pilot
+        self.old_y_data = self.y_data
+        
+        
+        # reset the correlator output
+        self.y_pilot = 0 +1j*0
+        self.y_data = 0 +1j*0
+        
+        
+        self.old_remcode_pilot = self.remcode_pilot
+        self.old_remcode_data = self.remcode_data
+        
+        self.old_remcarr = self.remcarr
+        
         # Carrier wipe-off
-        #if (self.evensample_flag) : # Set frequency for even samples
         fc = self.CenterFrequency + self.InitialDopplerShift - self.pFLLNCOOut
-            #self.previous_fc = self.CenterFrequency + self.InitialDopplerShift - self.pFLLNCOOut
-            
-        t = np.arange(self.pNumIntegSamples+1)/self.SampleRate
-        #phases = (2*np.pi*fc*t + self.pPreviousPhase - self.pPLLNCOOut)
-        phases = (2*np.pi*fc*t + self.pPreviousPhase - self.pPLLNCOOut)
+        t = np.arange(round(self.currnsamp)+1)/self.SampleRate
+        #phases = (2*np.pi*self.carrfreq*t + self.old_remcarr )
+        phases = (2*np.pi*fc*t + self.old_remcarr -self.pPLLNCOOut  )
+        iqsig = local_u * np.exp(-1j*phases[:-1])
         
-        #iqsig = u * np.exp(-1j*phases[:-1])
-        iqsig = localbuf * np.exp(-1j*phases[1:])
-        #iqsig = localbuf * np.exp(-1j*phases[:-1])
+        self.remcarr = ((phases[-1]) + self.pPLLNCOOut)%(2*np.pi) 
         
-        #GRAPH
         
-        i=np.arange(-self.pSamplesPerChip,self.pSamplesPerChip,0.1)
-        a_abs=[]
-        '''for j in i:
-            a=iqsig*np.roll(self.pPromptCode_pilot,round(j))
-            a_sum=np.sum(a)
-            a_abs.append(np.absolute(a_sum))
-        a_abs=np.array(a_abs)
-        plt.xlabel("I VALUES")
-        plt.ylabel("Absolte Values")
-        plt.plot(i,a_abs)
-        plt.show()'''
         
-        self.pPreviousPhase = (phases[-1] + self.pPLLNCOOut)
+        prn_code_prompt_pilot = np.zeros(self.currnsamp)
+        # prn_code_early_pilot = np.zeros(self.currnsamp)
+        # prn_code_late_pilot = np.zeros(self.currnsamp)
+        # prn_code_very_early_pilot = np.zeros(self.currnsamp)
+        # prn_code_very_late_pilot = np.zeros(self.currnsamp)
         
-        numSamplesPerHalfChip = round(self.pSamplesPerChip*0.15)
-        numSamplesPerThreeQuarterChip = round(self.pSamplesPerChip*0.6)
-        #numSamplesPerHalfChip = round(self.pSamplesPerChip*(-0.35))
-        #numSamplesPerThreeQuarterChip = round(self.pSamplesPerChip*0.1)
-        # Code wipe-off Pilot
-        # Update the prompt code appropriately
-        iq_e_pilot = iqsig*np.roll(self.pPromptCode_pilot, -1*numSamplesPerHalfChip) # Early
-        iq_ve_pilot =iqsig*np.roll(self.pPromptCode_pilot, -1*numSamplesPerThreeQuarterChip)# Very Early
-        iq_p_pilot = iqsig*self.pPromptCode_pilot # Prompt for Pilot
-        iq_l_pilot = iqsig*np.roll(self.pPromptCode_pilot, numSamplesPerHalfChip)# Late
-        iq_vl_pilot =iqsig*np.roll(self.pPromptCode_pilot, numSamplesPerThreeQuarterChip) # Very Late
+        
+        prn_code_prompt_data = np.zeros(self.currnsamp)
+
+        #start = time.perf_counter_ns()
+        # self.remcode_pilot = self.new_prn_code_interpolation1(prn_code_prompt_pilot,prn_code_early_pilot,prn_code_late_pilot,
+        #                                                      prn_code_very_early_pilot,prn_code_very_late_pilot,
+        #                                                      prn_code_data,(1/self.SampleRate) * self.codeFreq, self.old_remcode_pilot, self.currnsamp, self.dataCodeLength) 
+        
+        self.remcode_pilot = self.new_prn_code_interpolation1(prn_code_prompt_pilot,prn_code_prompt_data,
+                                                              (1/self.SampleRate) * self.codeFreq, 
+                                                              self.old_remcode_pilot, self.currnsamp, 
+                                                              self.dataCodeLength) 
+        
+        
+        #end = time.perf_counter_ns()
+        #print(f"Time taken PRN upsampler= {end-start:0.6f} seconds")
+        
+        # numSamples_Early_Late_Chip = round(self.pSamplesPerChip*0.2222)
+        # numSamples_VeryEarly_VeryLate_Chip = round(self.pSamplesPerChip*0.5)
+        
+        numSamples_Early_Late_Chip = round(self.pSamplesPerChip*self.early_late_spacing)
+        numSamples_VeryEarly_VeryLate_Chip = round(self.pSamplesPerChip*self.very_early_very_late_spacing )
+        
+        #print(f"iter = {iter}, remcode = {self.remcode_pilot}")
+        
+        prn_code_very_early_pilot = np.roll(prn_code_prompt_pilot, numSamples_VeryEarly_VeryLate_Chip )
+        prn_code_early_pilot = np.roll(prn_code_prompt_pilot, numSamples_Early_Late_Chip)
+        prn_code_late_pilot = np.roll(prn_code_prompt_pilot, -numSamples_Early_Late_Chip)
+        prn_code_very_late_pilot = np.roll(prn_code_prompt_pilot, -numSamples_VeryEarly_VeryLate_Chip)
+        
+        
+        
+        iq_ve_pilot = iqsig*prn_code_very_early_pilot
+        iq_e_pilot = iqsig*prn_code_early_pilot
+        iq_p_pilot = iqsig*prn_code_prompt_pilot
+        iq_l_pilot = iqsig*prn_code_late_pilot
+        iq_vl_pilot = iqsig*prn_code_very_late_pilot
         
         integeval_pilot = np.mean(iq_e_pilot)
         integlval_pilot = np.mean(iq_l_pilot)
         integveval_pilot = np.mean(iq_ve_pilot)
         integvlval_pilot = np.mean(iq_vl_pilot)
         integpval_pilot=np.mean(iq_p_pilot)
-        #print("pilot_prompt",np.abs(integpval_pilot))
-        #print("pilot_early_val:",np.abs(integeval_pilot))
-        #print("pilot_late_val:",np.abs(integlval_pilot))
-        #print("pilot_ve_val:",np.abs(integveval_pilot))
-        #print("pilot_vl_val:",np.abs(integvlval_pilot))
         
-        #Code wipe off for Data Channel
-        iq_e_data = iqsig*np.roll(self.pPromptCode_data, -1*numSamplesPerHalfChip) # Early
-        iq_ve_data = iqsig*np.roll(self.pPromptCode_data, -1*numSamplesPerThreeQuarterChip)# Very Early
-        iq_p_data = iqsig*self.pPromptCode_data # Prompt for Data channel
-        iq_l_data = iqsig*np.roll(self.pPromptCode_data, numSamplesPerHalfChip) # Late
-        iq_vl_data =iqsig*np.roll(self.pPromptCode_data, numSamplesPerThreeQuarterChip) # Very Late
+        iq_p_data = iqsig*prn_code_prompt_data
+        integpval_data= np.mean(iq_p_data)
         
-        integeval_data = np.mean(iq_e_data)
-        integlval_data = np.mean(iq_l_data)
-        integveval_data = np.mean(iq_ve_data)
-        integvlval_data = np.mean(iq_vl_data)
-        integpval_data=np.mean(iq_p_data)
-       # print("data_prompt",np.abs(integpval_data))
-        #print("data_early_val:",np.abs(integeval_data))
-        #print("data_late_val:",np.abs(integlval_data))
-        #print("data_ve_val:",np.abs(integveval_data))
-        #print("data_vl_val:",np.abs(integvlval_data))
 
         #Extract Data for Pilot Channel
-        millisecdata_pilot = iq_p_pilot.reshape((int(self.PLLIntegrationTime/10), -1)).T # Each column contains ten millisecond of data 
-        y_pilot = np.sum(millisecdata_pilot, axis=0) # Each element contains integrated value of one millisecond of data
-        #y_pilot = np.mean(millisecdata_pilot, axis=0)
-        integpval_pilot = np.sum(y_pilot)
-        #print("prompt",integpval_pilot)
+        self.y_pilot = integpval_pilot
+        
+        #Extract Data from Data Channel
+        self.y_data = integpval_data
         
         if len(iq_p_pilot) % 2 != 0: # Odd number of samples
             fllin_pilot = np.mean(np.reshape(np.concatenate([iq_p_pilot, [0]]), (2, -1)).T, axis=0) # Append a zero
             #fllin_pilot = np.mean(np.reshape(np.concatenate([remove_overlay, [0]]), (2, -1)).T, axis=0)
         else:
             fllin_pilot = np.mean(iq_p_pilot.reshape((2, -1)).T, axis=0)
-            #fllin_pilot = np.mean(remove_overlay.reshape((2, -1)).T, axis=0)
+       
+        
+        # if len(iq_p_data) % 2 != 0: # Odd number of samples
+        #     fllin_data = np.mean(np.reshape(np.concatenate([iq_p_data, [0]]), (2, -1)).T, axis=0) # Append a zero
+        #     #fllin_pilot = np.mean(np.reshape(np.concatenate([remove_overlay, [0]]), (2, -1)).T, axis=0)
+        # else:
+        #     fllin_data = np.mean(iq_p_data.reshape((2, -1)).T, axis=0)
+       
         
         
-        #Extract Data from Data Channel
-        millisecdata_data = iq_p_data.reshape((int(self.PLLIntegrationTime/10), -1)).T # Each column contains ten millisecond of data
-        
-        y_data = np.sum(millisecdata_data, axis=0) # Each element contains integrated value of one millisecond of data
-        #y_data = np.mean(millisecdata_data, axis=0) 
-        integpval_data = np.sum(y_data)
-        
-        
-        if len(iq_p_data) % 2 != 0: # Odd number of samples
-            fllin_data = np.mean(np.reshape(np.concatenate([iq_p_data, [0]]), (2, -1)).T, axis=0) # Append a zero
-            
-        else:
-            fllin_data = np.mean(iq_p_data.reshape((2, -1)).T, axis=0)
-            
-        
-        # DLL discriminator Pilot
-        E_pilot = np.linalg.norm([integeval_pilot, integveval_pilot])
-        L_pilot = np.linalg.norm([integlval_pilot, integvlval_pilot])
-        
-        delayerr_pilot = 0 
-        #delayerr = (E-L)/(2*(E+L)) # Non-coherent early minus late normalized detector
-        if ( (E_pilot + L_pilot ) != 0) :
-           delayerr_pilot = (E_pilot - L_pilot )/(2*(E_pilot + L_pilot )) # Non-coherent early minus late normalized detector
-        
-        # DLL discriminator Data
-        E_data = np.linalg.norm([integeval_data, integveval_data])
-        L_data = np.linalg.norm([integlval_data, integvlval_data])
-        
-        delayerr_data = 0 
-        #delayerr = (E-L)/(2*(E+L)) # Non-coherent early minus late normalized detector
-        if ( (E_data + L_data) != 0) :
-           delayerr_data = (E_data-L_data)/(2*(E_data + L_data)) # Non-coherent early minus late normalized detector
-        
-        delayerr = self.alpha * delayerr_pilot + (1-self.alpha)* delayerr_data
-        #delayerr = delayerr_pilot
-        
-        # DLL loop filter
-        if self.DLLOrder == 2:
-            # 1st integrator
-            wcurrent = delayerr*self.pDLLGain1*integtime + self.pDLLWPrevious1
-            loopfilterout = (wcurrent + self.pDLLWPrevious1)/2 + delayerr*self.pDLLGain2
-            self.pDLLWPrevious1 = wcurrent  # Acceleration accumulator
-        elif self.DLLOrder == 1:
-            loopfilterout = delayerr*self.pDLLGain1
-
-        # DLL NCO
-        delaynco = self.pDLLNCOOut+integtime*loopfilterout
-        #delaynco=integtime*loopfilterout
-        self.pDLLNCOOut = delaynco
-        
-        
-        
-        pherr_pilot = 0
-        pherr_data = 0
-        # PLL discriminator
-        if self.DisablePLL:
-            pherr_pilot = 0
-            pherr_data = 0
-        else:
-            #pherr = np.arctan(np.real(integpval)/np.imag(integpval))
-            #pherr = np.arctan2(np.real(integpval),np.imag(integpval))/(2*np.pi)
-            if (np.imag(integpval_pilot) != 0 ) :
-                pherr_pilot = np.arctan(np.real(integpval_pilot)/np.imag(integpval_pilot))
-                #pherr_pilot = np.arctan2(np.real(integpval_pilot),np.imag(integpval_pilot))
-            if (np.real(integpval_data) != 0 ) :
-                pherr_data = np.arctan(np.imag(integpval_data)/np.real(integpval_data))
-        
-        #pherr = self.alpha * pherr_pilot + (1-self.alpha)* pherr_data
-        pherr = pherr_pilot
-        
-        # PLL loop filter
-        if self.PLLOrder == 3:
-            # 1st integrator
-            wcurrent = pherr*self.pPLLGain1*integtime + self.pPLLWPrevious1
-            integ1out = (wcurrent + self.pPLLWPrevious1)/2 + pherr*self.pPLLGain2
-            self.pPLLWPrevious1 = wcurrent # Acceleration accumulator
-
-            # 2nd integrator
-            wcurrent = integ1out*integtime + self.pPLLWPrevious2
-            loopfilterout = (wcurrent + self.pPLLWPrevious2)/2 + pherr*self.pPLLGain3
-            self.pPLLWPrevious2 = wcurrent # Velocity accumulator
-        elif self.PLLOrder == 2:
-            wcurrent = pherr*self.pPLLGain1*integtime + self.pPLLWPrevious1
-            loopfilterout = (wcurrent + self.pPLLWPrevious1)/2 + pherr*self.pPLLGain2
-            self.pPLLWPrevious1 = wcurrent # Velocity accumulator
-
-        # PLL NCO
-        phnco = self.pPLLNCOOut + integtime*loopfilterout
-        #phnco=integtime*loopfilterout
-        self.pPLLNCOOut = phnco
-        
+        # FLL discriminator Pilot
         fqyerr = 0
         fqyerr_pilot =0
         fqyerr_data = 0
@@ -2072,44 +2258,149 @@ class NavicTracker:
         
         
         # FLL discriminator Data
-        phasor_data = np.conj(fllin_data[0])*fllin_data[1]
+        # phasor_data = np.conj(fllin_data[0])*fllin_data[1]
+        # fqyerr_data = -np.angle(phasor_data)/(np.pi*integtime)
         
-        fqyerr_data = -np.angle(phasor_data)/(np.pi*integtime)
-        
-        '''
-        
-        if (self.evensample_flag) :
-            self.previous_pherr_pilot = pherr_pilot
-            self.previous_pherr_data = pherr_data
-        else :      # Compute Frequency error using Differential Arctangent Discriminator method
-            val = self.__phase_for_fqyerr(pherr_pilot, self.previous_pherr_pilot)
-            fqyerr_pilot = val/(2*np.pi*integtime)
-            val = self.__phase_for_fqyerr(pherr_data, self.previous_pherr_data)
-            fqyerr_data = val/(2*np.pi*integtime)
-        '''
-        
-        fqyerr = self.alpha * fqyerr_pilot + (1-self.alpha)* fqyerr_data
-        
-        #fqyerr = fqyerr_pilot
+        fqyerr = fqyerr_pilot
+        #fqyerr = self.alpha*fqyerr_pilot + (1-self.alpha)*fqyerr_data
         
         
-        # FLL loop filter
-        if self.FLLOrder == 2:
-        # 1st integrator
-            wcurrent = fqyerr*self.pFLLGain1*integtime + self.pFLLWPrevious1
-            loopfilterout = (wcurrent + self.pFLLWPrevious1)/2 + fqyerr*self.pFLLGain2
-            self.pFLLWPrevious1 = wcurrent # Acceleration accumulator
-        elif self.FLLOrder == 1:
-            loopfilterout = fqyerr*self.pFLLGain1
-
-        # FLL NCO
-        fqynco = self.pFLLNCOOut + integtime*loopfilterout
-        #fqynco=integtime*loopfilterout
+        #First Oder FLL
+        fqynco = self.pFLLNCOOut + integtime*fqyerr*self.pFLLGain1
         self.pFLLNCOOut = fqynco
+        
+        # PLL discriminator
+        pherr_pilot = 0
+        pherr_data = 0
+        
+        if self.DisablePLL:
+            pherr_pilot = 0
+            pherr_data = 0
+        else:
+            if (np.imag(integpval_pilot) != 0 ) :
+                pherr_pilot = np.arctan(np.real(integpval_pilot)/np.imag(integpval_pilot))
+            # if (np.real(integpval_data) != 0 ) :
+            #     pherr_data = np.arctan(np.imag(integpval_data)/np.real(integpval_data))
 
-        #self.updatePromptCode() ##Update the prompt code for next set of sample
+        pherr = pherr_pilot
+        
+        #pherr = self.alpha * pherr_pilot + (1-self.alpha) * pherr_data
+        
+        # # PLL loop filter
+        if self.PLLOrder == 3:
+            # 1st integrator
+            wcurrent = pherr*self.pPLLGain1*integtime + self.pPLLWPrevious1
+            integ1out = (wcurrent + self.pPLLWPrevious1)/2 + pherr*self.pPLLGain2
+            self.pPLLWPrevious1 = wcurrent # Acceleration accumulator
+
+            # 2nd integrator
+            wcurrent = integ1out*integtime + self.pPLLWPrevious2
+            loopfilterout = (wcurrent + self.pPLLWPrevious2)/2 + pherr*self.pPLLGain3
+            self.pPLLWPrevious2 = wcurrent # Velocity accumulator
+        elif self.PLLOrder == 2:
+        
+            #2nd Order PLL
+            wcurrent = pherr*self.pPLLGain1*integtime + self.pPLLWPrevious1
+            loopfilterout = (wcurrent + self.pPLLWPrevious1)/2 + pherr*self.pPLLGain2
+            self.pPLLWPrevious1 = wcurrent # Velocity accumulator
+
+        #PLL NCO
+        phnco = self.pPLLNCOOut + integtime*loopfilterout
+        #phnco = self.pPLLNCOOut + self.pPLLGain2*(pherr- self.pPLLWPrevious1) + self.pPLLGain1*integtime*pherr
+        
+        self.pPLLNCOOut = phnco
+        #self.pPLLWPrevious1 = pherr
+        
+        
+        # DLL discriminator Pilot
+        delayerr_pilot = 0
+        E_pilot = np.linalg.norm([integeval_pilot, integveval_pilot])
+        L_pilot = np.linalg.norm([integlval_pilot, integvlval_pilot])
+        
+         
+        if ( (E_pilot + L_pilot ) != 0) :
+                delayerr_pilot = (E_pilot - L_pilot )/((E_pilot + L_pilot )) # Non-coherent early minus late normalized detector
+                
+        #delayerr_pilot = (0.25*(abs_ve-abs_vl)/(abs_ve+abs_vl)) + (0.5*(abs_e-abs_l)/(abs_e+abs_l))
+              
+        #DLL discriminator Data
+        delayerr_data = 0
+        # E_data = np.linalg.norm([integeval_data, integveval_data])
+        # L_data = np.linalg.norm([integlval_data, integvlval_data])
+        
+        # E_data = np.linalg.norm([integeval_data])
+        # L_data = np.linalg.norm([integlval_data])
+        
+         
+        # if ( (E_data + L_data) != 0) :
+        #         delayerr_data = (E_data-L_data)/((E_data + L_data)) # Non-coherent early minus late normalized detector
+        
+        delayerr = delayerr_pilot
+        
+        #delayerr = self.alpha * delayerr_pilot + (1-self.alpha)* delayerr_data
+        
+        # # DLL loop filter
+        # if self.DLLOrder == 2:
+        #     # 1st integrator
+        #     wcurrent = delayerr*self.pDLLGain1*integtime + self.pDLLWPrevious1
+        #     loopfilterout = (wcurrent + self.pDLLWPrevious1)/2 + delayerr*self.pDLLGain2
+        #     self.pDLLWPrevious1 = wcurrent  # Acceleration accumulator
+        # elif self.DLLOrder == 1:
+        #     loopfilterout = delayerr*self.pDLLGain1
+
+        # # DLL NCO
+        # delaynco = self.pDLLNCOOut+integtime*loopfilterout
+        #delaynco=integtime*loopfilterout
+        
+        #2nd Order DLL
+        delaynco = self.pDLLNCOOut + self.pDLLGain2*(delayerr- self.pDLLWPrevious1) + self.pDLLGain1*integtime*delayerr
+        self.pDLLNCOOut = delaynco
+        
+        self.pDLLWPrevious1 = delayerr
+        
+        #carrier aiding DLL */
+        self.codeFreq = self.ChipRate - self.pDLLNCOOut #+ (fc - self.CenterFrequency) * self.ChipRate / 1575420000
+        
+        # abs_p = np.abs(integpval_pilot)
+        # abs_ve = np.abs(integveval_pilot)
+        # abs_e = np.abs(integeval_pilot)
+        # abs_l = np.abs(integvlval_pilot)
+        # abs_vl = np.abs(integlval_pilot)
+        
+        
+        
+        # print(abs_p, abs_ve,abs_e,abs_l,abs_vl,self.currnsamp,delayerr,self.codeFreq)
+        # plt_obj = np.array([abs_ve,abs_e,abs_p,abs_l,abs_vl])
+        # plt.plot(plt_obj, marker='o')
+        # plt.show()
+        
+        
+        
+        # corr_abs_array = np.array([abs_ve, abs_e, abs_p, abs_l, abs_vl])
+        # maxIndex = np.argmax(corr_abs_array)
+        
+        # print("Remcode before", self.remcode_pilot, "\n")
+        # if (maxIndex == 0): #VE is largest; adjust Prompt to VE
+        #     self.remcode_pilot += self.very_early_very_late_spacing
+        # elif(maxIndex == 1): #E is largest ; adjust Prompt to E
+        #     self.remcode_pilot += self.early_late_spacing
+        # elif(maxIndex == 3): #L is largest ; adjust Prompt to L
+        #     self.remcode_pilot -= self.early_late_spacing
+        # elif (maxIndex == 4): #VL is largest ; adjust Prompt to VL
+        #     self.remcode_pilot -= self.very_early_very_late_spacing 
+        # elif(maxIndex == 2):
+        #     if(abs_e >= abs_l):
+        #         self.remcode_pilot += self.early_late_spacing/2.0
+        #     else :
+        #         self.remcode_pilot -= self.early_late_spacing/2.0
+        
+        # print("Remcode after", self.remcode_pilot, "\n")
+        
+        
+        
         # Phase lock indictor and SNR Threshold calcuator
-        cn0_cap, pli = self._Lock_indicator_calc(y_data)
+        # cn0_cap, pli = self._Lock_indicator_calc(y_data)
+        cn0_cap, pli = self._Lock_indicator_calc(self.y_data)
         
         if ( (not math.isnan(cn0_cap))  and (not math.isnan(pli)) ) :
             if ( cn0_cap <  self.CN0_min or pli < self.carrier_lock_detector_threshold ) :
@@ -2119,7 +2410,12 @@ class NavicTracker:
         else :
             self.lock_fail_counter  += 1
         
-        return y_pilot, y_data, fqyerr, fqynco, pherr, phnco, delayerr, delaynco, cn0_cap, pli, self.lock_fail_counter,fc
+        # print (iter,"\n")
+        # print(self.currnsamp, self.y_pilot, self.y_data, fqyerr, fqynco, pherr, self.pPLLNCOOut, delayerr, self.pDLLNCOOut, cn0_cap, pli, self.lock_fail_counter,self.codeFreq, self.remcode_pilot)
+        # self.spectrum_plot (iq_p_pilot)
+        
+        
+        return self.currnsamp, self.y_pilot, self.y_data, fqyerr, fqynco, pherr, self.pPLLNCOOut, delayerr, self.pDLLNCOOut, cn0_cap, pli, self.lock_fail_counter,self.carrfreq, self.remcode_pilot
         #return y_pilot, y_data, fqyerr, self.pFLLNCOOut, pherr, phnco, delayerr, delaynco,self.previous_fc
     
     def _Lock_indicator_calc(self, y_data) :
@@ -2128,23 +2424,19 @@ class NavicTracker:
         return self.lock_indicator.CN0_cap(), self.lock_indicator.phase_lock_indicator()
     
 
-    def __upsample_table(self, codeBase, samplingFreq, codeLength ):
+    def __upsample_table(self, codeBase):
         """Upsample PRN sequence of satellite being tracked
      
         :param list codeBase: PRN sequence for complete period
         :param list samplingFreq: Desired sampling frequency
         :returns list y: Sampled PRN sequence"""
-        #codeLength = 1023
-        codeFreqBasis = self.ChipRate
-        samplingPeriod = 1/samplingFreq
-        sampleCount = int(np.round(samplingFreq / (codeFreqBasis / codeLength)))
-        indexArr = (np.arange(sampleCount)*samplingPeriod*codeFreqBasis).astype(np.float32)     # Avoid floating point error due to high precision
-        indexArr = indexArr.astype(int)
+        samplingPeriod = 1/self.SampleRate
+        indexArr = (np.arange(self.currnsamp)*samplingPeriod*self.ChipRate).astype(np.float32)     # Avoid floating point error due to high precision
+        indexArr = (indexArr.astype(int))%self.dataCodeLength
         return codeBase[indexArr]
     
     def resetImpl(self):
         # Initialize / reset discrete-state properties
-        self.pBuffer = np.zeros(round(self.pNumSamplesToAppend))
         self.pFLLWPrevious1 = 0
         self.pFLLWPrevious2 = 0
         self.pFLLNCOOut = 0
@@ -2153,8 +2445,30 @@ class NavicTracker:
         self.pPLLNCOOut = 0
         self.pDLLWPrevious1 = 0
         self.pDLLNCOOut = 0
+        
+    def spectrum_plot (self, Data):
+        num_samples = len(Data)
+        # Compute FFT
+        fft_result = np.fft.fft(Data)
+        fft_freqs = np.fft.fftfreq(num_samples, d=1/self.SampleRate)
+        
+        # Shift the frequencies for correct ordering
+        fft_values_shifted = np.fft.fftshift(fft_result)
+        freqs_shifted = np.fft.fftshift(fft_freqs)
+        
+        # Compute Power Spectral Density (in dB)
+        psd = 20 * np.log10(np.abs(fft_values_shifted) / num_samples)
+        print (psd[np.argmax(psd)], np.argmax(psd))
+        # Plot the Spectrum
+        plt.figure(figsize=(12, 6))
+        plt.plot(freqs_shifted / 1e6, psd, label="Spectrum")  # Convert freq to MHz
+        plt.title("Spectrum of NavIC L1 Baseband Signal")
+        plt.xlabel("Frequency (MHz)")
+        plt.ylabel("Power (dB)")
+        plt.grid()
+        plt.legend()
+        plt.show()
 #end of acquisition and tracking code
-
 
 class decoder():
     """Function decodes the subframes
@@ -2180,27 +2494,29 @@ class decoder():
         self.T_s3=T_s3
 
     def subframes_decode(self,symbols):
+        np.set_printoptions(threshold=np.inf)
+       
         #BCH decoding - Subframe1
-        s1_received=symbols[:52]
-        s1_decoded=self.bch_decode(s1_received)
-
-        sub23=symbols[52:]
+        s1_received = symbols[:52]
+        s1_decoded = self.bch_decode(s1_received)
+        
+        sub23 = symbols[52:1800]
         #Deinterleaving Subframe2 and Subframe3
         k=46
         n=38
         deinterleave = lambda x,k,n: x.reshape(k,-1).T.flatten()
-        Nav_deinter= deinterleave(sub23,k,n)
+        Nav_deinter = deinterleave(sub23,k,n)
 
         #LDPC decoding - Subframe2
-        s2_received=Nav_deinter[:1200]
+        s2_received = Nav_deinter[:1200]
         H=(self.H_transpose(self.A_s2,self.B_s2,self.C_s2,self.D_s2,self.E_s2,self.T_s2)).T
-        s2_decoded=self.Ldpc_decode(H,s2_received)
-
+        s2_decoded = self.Ldpc_decode(H,s2_received)
+        
         #LDPC decoding - Subframe3
-        s3_received=Nav_deinter[1200:]
+        s3_received = Nav_deinter[1200:]
         H=(self.H_transpose(self.A_s3,self.B_s3,self.C_s3,self.D_s3,self.E_s3,self.T_s3)).T
-        s3_decoded=self.Ldpc_decode(H,s3_received)
-
+        s3_decoded = self.Ldpc_decode(H,s3_received)
+            
         return s1_decoded,s2_decoded[:600],s3_decoded[:274]
 
     def H_transpose(self,A,B,C,D,E,T):
@@ -2265,3 +2581,48 @@ class decoder():
                 #print(" " * (13-len(divstr)), "-" * origlen)
             div >>= 1
         return print("%14s <<< remainder" % self.bitstring(rem))
+
+def file_read(file, sample_count):
+    #F_nums1 = np.fromfile(file, dtype=np.uint8, count=NSAMPLES)
+    F_nums11 = np.fromfile(file, dtype=np.uint8, count=sample_count)
+
+    F_nums1 = []
+    for i in range(sample_count):
+        for j in range(4) : ## make 2 bit data from one byte
+            F_nums1.append((F_nums11[i] >> (6-2*j)) & (0b11))
+        
+    # Convert data as per the byte structure
+    F_nums = np.zeros_like(F_nums1, dtype=float)
+    for i, val in enumerate(F_nums1):
+        if val == 2:
+            F_nums[i] = -3
+        elif val == 0:
+            F_nums[i] = 1
+        elif val == 1:
+            F_nums[i] = 3
+        elif val == 3:
+            F_nums[i] = -1
+
+    # Generate Data
+    Data = np.zeros((sample_count // 4, 4), dtype=float)
+    for i in range(len(Data)):
+        Data[i, 2] = F_nums[4 * i+3]
+        Data[i, 3] = F_nums[4 * i + 2]
+        Data[i, 0] = F_nums[4 * i + 1]
+        Data[i, 1] = F_nums[4 * i + 0]
+
+    data_len = len(Data)*4
+    waveform = np.zeros(data_len, dtype=int)
+    for i in range(data_len):
+        waveform[i] = Data[i // 4, i % 4]
+        
+    ##Here, number of samples is 185480 instead of 185483
+    t_lowerSample_Rate = np.arange(0,1,1/data_len)
+    #waveform1 = waveform * np.exp(-1j*2*np.pi*if_frequency*t_lowerSample_Rate) # Remove IF frequency
+
+    # Upsample using interp1d to 185483 
+    f_interp = interp1d(t_lowerSample_Rate, waveform, kind='linear', fill_value='extrapolate')
+    t_new = np.arange(0, 1, 1/(sample_count))
+    return f_interp(t_new)
+
+
