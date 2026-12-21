@@ -52,14 +52,14 @@ class navic_l1_navigation_data:
         #subframe 1
         self.toi = binary_to_decimal(subframe_1, signed=False)*18
         
-        #subframe 1
+        #subframe 2
         self.week_no          =                binary_to_decimal(subframe_2[0:13], signed=False)
         self.itow             =                binary_to_decimal(subframe_2[13:21], signed=False)
         self.alert            =                subframe_2[21]
         self.l1_sps_health    =                subframe_2[22]
         self.iod              =                binary_to_decimal(subframe_2[23:27], signed=False)
-        self.urai             =                binary_to_decimal(subframe_2[27:32], signed=False)
-        self.t_oec            =                binary_to_decimal(subframe_2[32:43], signed=True)*300
+        self.urai             =                binary_to_decimal(subframe_2[27:32], signed=True)
+        self.t_oec            =                binary_to_decimal(subframe_2[32:43], signed=False)*300
         self.delta_A          =                binary_to_decimal(subframe_2[43:69], signed=True)*(2**(-9))
         self.a_dot            =                binary_to_decimal(subframe_2[69:95], signed=True)*(2**(-21))
         self.delta_n_0        =                binary_to_decimal(subframe_2[95:114], signed=True)*(2**(-44))*np.pi
@@ -86,21 +86,18 @@ class navic_l1_navigation_data:
         self.rsf              =                subframe_2[566]
         self.spare            =                binary_to_decimal(subframe_2[567:570], signed=False)
         self.prnid            =                binary_to_decimal(subframe_2[570:576], signed=False)
-        
-        
-        self.psuedorange         =                0
+                
+        self.pseudorange         =                0
         self.receive_time_uncorr =                0
         self.tr_time_uncorr      =                0
         self.tr_time_corr        =                0
-    
-    
-    def compute_psuedorange_and_time_uncorrected(self, sampling_rate):
-        #compute reftow
-        reftow = 3600*24*7
+        self.delta_t_sv          =                0
         
-        #may be for navic 68.802 is not valid
-        self.receive_time_uncorr = reftow + 120.083 / 1000.0
-        self.tr_time_uncorr      = self.receive_time_uncorr - (self.psuedorange/SPEED_OF_LIGHT)
+        #satellite ecef coordinates
+        self.ecef_x = 0
+        self.ecef_y = 0
+        self.ecef_z = 0
+    
     
     def compute_ecc_anamoly(self,t):
         iterations = 200
@@ -111,13 +108,18 @@ class navic_l1_navigation_data:
         if(tk < -302400):
             tk = tk + 604800
         
-        semi_major_axix = A_ref + self.delta_A + self.a_dot*tk
+        semi_major_axis = A_ref + self.delta_A + self.a_dot*tk
         delta_n = self.delta_n_0 + (self.delta_n_dot*tk)/2
-        n0 = np.sqrt(mu/semi_major_axix)/semi_major_axix
+        n0 = np.sqrt(mu/semi_major_axis)/semi_major_axis
         n = n0 + delta_n
         M_k = self.M_0 + n*tk
         
-        E_k = M_k if self.e < 0.8 else math.pi
+        if self.e < 0.8:
+            E_k = M_k
+            
+        else:
+           E_k =  math.pi
+            
         correction = E_k - (M_k + self.e * math.sin(M_k))
 
         # Solve iteratively
@@ -140,8 +142,8 @@ class navic_l1_navigation_data:
         E_k = self.compute_ecc_anamoly(self.tr_time_uncorr)
         A0 = A_ref + self.delta_A
         delta_tr = -4.442807633e-10 * self.e * np.sqrt(A0)*np.sin(E_k)
-        delta_t_sv  =   self.af0 + self.af1* delta_t + self.af2*(delta_t**2) + delta_tr  
-        self.tr_time_corr = self.tr_time_uncorr - delta_t_sv
+        self.delta_t_sv  =   self.af0 + self.af1* delta_t + self.af2*(delta_t**2) + delta_tr  
+        self.tr_time_corr = self.tr_time_uncorr -  self.delta_t_sv
 
 
     def compute_satellite_positions(self):
@@ -154,7 +156,7 @@ class navic_l1_navigation_data:
         semi_major_axix = A_ref + self.delta_A + self.a_dot*tk
         E_k = self.compute_ecc_anamoly(self.tr_time_corr)
         
-        true_anamoly = np.atan2(((np.sqrt(1 - self.e**2) * np.sin(E_k))/(1-self.e*np.cos(E_k))),
+        true_anamoly = np.arctan2(((np.sqrt(1 - self.e**2) * np.sin(E_k))/(1-self.e*np.cos(E_k))),
                                 (np.cos(E_k) - self.e)/(1-self.e*np.cos(E_k)))
         
         phi_k = true_anamoly + self.w
@@ -170,7 +172,14 @@ class navic_l1_navigation_data:
         xk_1 = r_k * np.cos(u_k)
         yk_1 = r_k * np.sin(u_k)
         
-       # Omega_k  =   self.Omega_0 +  
+        Omega_k  =   self.Omega_0 + (self.Omega_dot - Omega_dot_e)*tk - Omega_dot_e * self.t_oec
+        
+        self.ecef_x = xk_1 * np.cos(Omega_k) - yk_1*np.cos(i_k) * np.sin(Omega_k)
+        self.ecef_y = xk_1 * np.sin(Omega_k) + yk_1*np.cos(i_k) * np.cos(Omega_k)
+        self.ecef_z = yk_1 * np.sin(i_k)
+        
+        print("---------------------------------------------------------------------------------------------------------------------")
+        print(f"  PRN ID = {self.prnid} x = {self.ecef_x} y = {self.ecef_y} z = {self.ecef_z} Pseudo range = {self.pseudorange}")
         
 
 
