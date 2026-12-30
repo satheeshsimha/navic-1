@@ -34,7 +34,7 @@ class LockIndicator():
     def CN0_cap(self):
         l = len(self.buf)
         if (l == self.buf._capacity):
-              estimated_sig_power = np.mean(np.abs(np.real(self.buf)))**2
+              estimated_sig_power = np.mean(np.abs(np.imag(self.buf)))**2
               estimated_total_power = np.mean(np.abs(self.buf)**2)
               if ((estimated_total_power - estimated_sig_power) != 0):
                 rho_cap =  (estimated_sig_power)/(estimated_total_power - estimated_sig_power)
